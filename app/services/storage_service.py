@@ -32,22 +32,28 @@ class StorageService:
     def new_file_id() -> str:
         return uuid.uuid4().hex
 
+
+    @staticmethod
+    def path_for(file_id: str) -> str:
+        if settings.STORAGE_BACKEND == 'local':
+            return os.path.join(settings.LOCAL_STORAGE_DIR, f"{file_id}.enc")
+        return f"{S3_PREFIX}{file_id}.enc"
+        
     @staticmethod
     async def save_file(file_id: str, raw_bytes: bytes) -> str:
         data = encrypt_pdf_payload(raw_bytes)
-
+        path = StorageService.path_for(file_id)
+        
         if settings.STORAGE_BACKEND == "local":
             os.makedirs(settings.LOCAL_STORAGE_DIR, exist_ok=True)
-            path = os.path.join(settings.LOCAL_STORAGE_DIR, f"{file_id}.enc")
-            async with aiofiles.open(path, "wb") as f:
+            async with aiofiles.open(path, "xb") as f:
                 await f.write(data)
             return path
 
-        key = f"{S3_PREFIX}{file_id}.enc"
         await asyncio.to_thread(
-            s3().put_object, Bucket=settings.S3_BUCKET_NAME, Key=key, Body=data, ContentType="application/octet-stream"
+            s3().put_object, Bucket=settings.S3_BUCKET_NAME, Key=path, Body=data, ContentType="application/octet-stream"
         )
-        return key
+        return path
 
     @staticmethod
     async def get_file(path: str) -> bytes:
@@ -56,14 +62,19 @@ class StorageService:
                 return decrypt_pdf_payload(await f.read())
 
         def _read() -> bytes:
-            return s3().get_object(Bucket=settings.S3_BUCKET_NAME, Key=path)["Body"].read()
-
-        return decrypt_pdf_payload(await asyncio.to_thread(_read))
+            body = s3().get_object(Bucket=settings.S3_BUCKET_NAME, Key=path)["Body"]
+            try:
+                return body.read()
+            finally:
+                body.close()
 
     @staticmethod
     async def delete_file(path: str) -> None:
         if settings.STORAGE_BACKEND == "local":
-            if os.path.exists(path):
+            try:
                 os.remove(path)
+            except FileNotFoundError:
+                pass
             return
         await asyncio.to_thread(s3().delete_object, Bucket=settings.S3_BUCKET_NAME, Key=path)
+
