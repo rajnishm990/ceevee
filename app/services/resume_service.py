@@ -18,6 +18,7 @@ from app.repositories.version_repo import VersionRepository
 from app.schemas.section import SectionCreate, SectionUpdate
 from app.services import pdf_engine
 from app.services.storage_service import StorageService
+from app.services.storage_transaction import storage_transaction
 
 
 class ResumeService:
@@ -87,18 +88,22 @@ class ResumeService:
         except pdf_engine.PdfReadError as exc:
             raise UnsupportedFileException(str(exc)) from exc
 
-        stored_path = await StorageService.save_file(StorageService.new_file_id(), raw_bytes)
-        version = await self.version_repo.create(
-            section_id=section.id,
-            version_number=await self.version_repo.next_version_number(section.id),
-            base_template_url=stored_path,
-            coordinate_map=layout["coordinate_map"],
-            content=layout["content"],
-            page_info=layout["page_info"],
-            label=label,
-        )
-        if section.active_version_id is None:
-            await self.section_repo.set_active_version(section, version.id)
+        try:
+            async with storage_transaction(self.version_repo.session) as tx:
+                stored_path = await tx.save(raw_bytes)
+                version = await self.version_repo.create(
+                    section_id=section.id,
+                    version_number=await self.version_repo.next_version_number(section.id),
+                    base_template_url=stored_path,
+                    coordinate_map=layout["coordinate_map"],
+                    content=layout["content"],
+                    page_info=layout["page_info"],
+                    label=label,
+                )
+                if section.active_version_id is None:
+                    await self.section_repo.set_active_version(section, version.id)
+        except IntegrityError as exc:
+            raise ConflictException("Another version was created at the same moment. Please try again.") from exc
         return version
 
     async def get_owned_version(self, version_id: int, user_id: int):
@@ -144,12 +149,12 @@ class ResumeService:
         merged, rendered = await self._render(version, updated_content)
 
         old_final = version.final_pdf_url
-        new_path = await StorageService.save_file(StorageService.new_file_id(), rendered)
-        if not await self.version_repo.save_edit(version, expected, merged, new_path):
-            await self._delete_files([new_path])
-            raise ConflictException("This version was changed elsewhere. Reload to continue.")
-        if old_final:
-            await self._delete_files([old_final])
+        async with storage_transaction(self.version_repo.session) as tx:
+            new_path = await tx.save(rendered)
+            if not await self.version_repo.save_edit(version, expected, merged, new_path):
+                raise ConflictException("This version was changed elsewhere. Reload to continue.")
+            if old_final:
+                tx.delete_after_commit([old_final])
         return version
 
     async def fork_version(
@@ -162,30 +167,24 @@ class ResumeService:
         base_bytes = await StorageService.get_file(source.base_template_url)
         merged, rendered = await self._render(source, updated_content, base_bytes)
 
-        stored: List[str] = []
         try:
-            base_path = await StorageService.save_file(StorageService.new_file_id(), base_bytes)
-            stored.append(base_path)
-            final_path = await StorageService.save_file(StorageService.new_file_id(), rendered)
-            stored.append(final_path)
-            version = await self.version_repo.create(
-                section_id=section.id,
-                version_number=await self.version_repo.next_version_number(section.id),
-                base_template_url=base_path,
-                final_pdf_url=final_path,
-                coordinate_map=source.coordinate_map,
-                content=merged,
-                page_info=source.page_info,
-                label=label or f"Edited from v{source.version_number}",
-            )
-            if make_active:
-                await self.section_repo.set_active_version(section, version.id)
+            async with storage_transaction(self.version_repo.session) as tx:
+                base_path = await tx.save(base_bytes)
+                final_path = await tx.save(rendered)
+                version = await self.version_repo.create(
+                    section_id=section.id,
+                    version_number=await self.version_repo.next_version_number(section.id),
+                    base_template_url=base_path,
+                    final_pdf_url=final_path,
+                    coordinate_map=source.coordinate_map,
+                    content=merged,
+                    page_info=source.page_info,
+                    label=label or f"Edited from v{source.version_number}",
+                )
+                if make_active:
+                    await self.section_repo.set_active_version(section, version.id)
         except IntegrityError as exc:
-            await self._delete_files(stored)
             raise ConflictException("Another version was created at the same moment. Please try again.") from exc
-        except Exception:
-            await self._delete_files(stored)
-            raise
         return version
 
     async def update_label(self, version_id: int, user_id: int, label: Optional[str]):
@@ -195,11 +194,12 @@ class ResumeService:
     async def delete_version(self, version_id: int, user_id: int) -> None:
         version = await self.get_owned_version(version_id, user_id)
         section = await self.section_repo.get_by_id(version.section_id)
-        if section.active_version_id == version.id:
-            await self.section_repo.set_active_version(section, None)
         paths = self._paths_of([version])
-        await self.version_repo.delete(version)
-        await self._delete_files(paths)
+        async with storage_transaction(self.version_repo.session) as tx:
+            if section.active_version_id == version.id:
+                await self.section_repo.set_active_version(section, None)
+            await self.version_repo.delete(version)
+            tx.delete_after_commit(paths)
 
     async def get_version_pdf_bytes(self, version_id: int, user_id: int, *, original: bool = False) -> bytes:
         version = await self.get_owned_version(version_id, user_id)
@@ -233,8 +233,8 @@ class ResumeService:
                 paths.append(v.final_pdf_url)
         return paths
 
-    @staticmethod
-    async def _delete_files(paths: List[str]) -> None:
-        for path in paths:
-            await StorageService.delete_file(path)
+    # @staticmethod
+    # async def _delete_files(paths: List[str]) -> None:
+    #     for path in paths:
+    #         await StorageService.delete_file(path)
 
