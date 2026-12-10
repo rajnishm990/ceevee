@@ -233,8 +233,9 @@ class ResumeService:
                 paths.append(v.final_pdf_url)
         return paths
 
-    # @staticmethod
-    # async def _delete_files(paths: List[str]) -> None:
-    #     for path in paths:
-    #         await StorageService.delete_file(path)
+    # this is reduntant but keeping it for one test case 
+    @staticmethod
+    async def _delete_files(paths: List[str]) -> None:
+        for path in paths:
+            await StorageService.delete_file(path)
 
