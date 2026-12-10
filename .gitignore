@@ -5,7 +5,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
-local_storage/
+
 # ==========================================
 # Virtual Environments (Local dependencies)
 # ==========================================
@@ -93,3 +93,12 @@ nslog/
 Thumsc.db
 ehthumbs.db
 Icon?
+
+# Encrypted resume objects and local key files
+/local_storage/
+*.enc
+*.pem
+*.key
+*.sqlite
+*.sqlite-*
+*.db-*

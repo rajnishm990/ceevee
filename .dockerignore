@@ -8,3 +8,9 @@ local_storage
 *.db
 .env*
 docker-compose.yml
+*.enc
+*.pem
+*.key
+*.sqlite*
+*.db-*
+secrets.json
